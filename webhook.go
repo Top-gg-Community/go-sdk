@@ -7,24 +7,23 @@ import (
 	"net/url"
 )
 
-type WebhookListenerFunc func([]byte)
+type ListenerFunc func(*WebhookPayload)
 
 type WebhookListener struct {
 	token   string
-	path    string
-	handler WebhookListenerFunc
+	handler ListenerFunc
 	mux     *http.ServeMux
 }
 
-type WebhookVotePayload struct {
-	// ID of the project that received a vote
-	ReceiverId string
+type WebhookPayload struct {
+	// ID of the bot that received a vote
+	Bot string
 
 	// ID of the user who voted
-	VoterId string
+	User string
 
-	// Whether this vote is just a test done from the page settings
-	IsTest bool
+	// The type of the vote (should always be "upvote" except when using the test button it's "test")
+	Type string
 
 	// Whether the weekend multiplier is in effect, meaning users votes count as two
 	IsWeekend bool
@@ -33,55 +32,28 @@ type WebhookVotePayload struct {
 	Query url.Values
 }
 
-type wVotePayload struct {
-	Bot       *string `json:"bot"`
-	Server    *string `json:"guild"`
-	User      string  `json:"user"`
-	Type      string  `json:"type"`
-	IsWeekend *bool   `json:"isWeekend"`
-	Query     string  `json:"query"`
-}
+type wPayload struct {
+	// ID of the bot that received a vote
+	Bot string `json:"bot"`
 
-func NewWebhookVotePayload(data []byte) (*WebhookVotePayload, error) {
-	p := &wVotePayload{}
+	// ID of the user who voted
+	User string `json:"user"`
 
-	if err := json.Unmarshal(data, p); err != nil {
-		return nil, err
-	}
+	// The type of the vote (should always be "upvote" except when using the test button it's "test")
+	Type string `json:"type"`
 
-	m, err := url.ParseQuery(p.Query)
+	// Whether the weekend multiplier is in effect, meaning users votes count as two
+	IsWeekend bool `json:"isWeekend"`
 
-	if err != nil {
-		return nil, err
-	}
-
-	receiverId := p.Bot
-
-	if receiverId == nil {
-		receiverId = p.Server
-	}
-
-	isWeekend := false
-
-	if p.IsWeekend != nil {
-		isWeekend = *p.IsWeekend
-	}
-
-	return &WebhookVotePayload{
-		ReceiverId: *receiverId,
-		VoterId:    p.User,
-		IsTest:     p.Type == "test",
-		IsWeekend:  isWeekend,
-		Query:      m,
-	}, nil
+	// Query string params found on the /bot/:ID/vote page. Example: ?a=1&b=2
+	Query string `json:"query"`
 }
 
 // Create a new webhook listener
-func NewWebhookListener(token string, path string, handler func([]byte)) *WebhookListener {
+func NewListener(token string, handler func(*WebhookPayload)) *WebhookListener {
 	return &WebhookListener{
 		token:   token,
-		path:    path,
-		handler: WebhookListenerFunc(handler),
+		handler: ListenerFunc(handler),
 	}
 }
 
@@ -90,12 +62,12 @@ func NewWebhookListener(token string, path string, handler func([]byte)) *Webhoo
 func (wl *WebhookListener) Serve(addr string) error {
 	wl.mux = http.NewServeMux()
 
-	wl.mux.HandleFunc(wl.path, wl.handleRequest)
+	wl.mux.HandleFunc("/", wl.handlePayload)
 
 	return http.ListenAndServe(addr, wl.mux)
 }
 
-func (wl *WebhookListener) handleRequest(w http.ResponseWriter, r *http.Request) {
+func (wl *WebhookListener) handlePayload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 
@@ -114,7 +86,25 @@ func (wl *WebhookListener) handleRequest(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	p := &wPayload{}
+
+	if err = json.Unmarshal(body, p); err != nil {
+		return
+	}
+
+	m, err := url.ParseQuery(p.Query)
+
+	if err != nil {
+		m = nil
+	}
+
 	w.WriteHeader(http.StatusNoContent)
 
-	wl.handler(body)
+	wl.handler(&WebhookPayload{
+		Bot:       p.Bot,
+		User:      p.User,
+		Type:      p.Type,
+		IsWeekend: p.IsWeekend,
+		Query:     m,
+	})
 }

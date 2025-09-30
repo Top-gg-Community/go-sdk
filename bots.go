@@ -27,8 +27,17 @@ type Bot struct {
 	// The username of the bot
 	Username string `json:"username"`
 
+	// The discriminator of the bot
+	Discriminator string `json:"-"`
+
 	// The bot's avatar url
 	Avatar string `json:"avatar"`
+
+	// The cdn hash of the bot's avatar if the bot has none
+	DefAvatar string `json:"-"`
+
+	// The library of the bot
+	Library string `json:"-"`
 
 	// The prefix of the bot
 	Prefix string `json:"prefix"`
@@ -69,8 +78,17 @@ type Bot struct {
 	// The amount of votes the bot has
 	Points int `json:"points"`
 
+	// The GuildID for the donate bot (undocumented) (may be empty)
+	DonateBotGuildID string `json:"-"`
+
 	// The amount of servers the bot is in
 	ServerCount int `json:"server_count"`
+
+	// Server affiliation ("Servers this bot is in" field) (undocumented)
+	GuildAffiliation []string `json:"-"`
+
+	// The amount of servers the bot is in per shard. Always present but can be empty (undocumented)
+	Shards []int `json:"-"`
 
 	// The bot's reviews
 	Review *Reviews `json:"reviews"`
@@ -85,7 +103,7 @@ type GetBotsPayload struct {
 	// Default 0
 	Offset int
 
-	// [Deprecated since API v0] Field search filter
+	// Field search filter
 	Search map[string]string
 
 	// The field to sort by descending, valid field names are "id", "date", and "monthlyPoints".
@@ -117,10 +135,10 @@ type BotStats struct {
 	// The amount of servers the bot is in (may be empty)
 	ServerCount int `json:"server_count"`
 
-	// [Deprecated since API v0] The amount of servers the bot is in per shard. Always present but can be empty
+	// The amount of servers the bot is in per shard. Always present but can be empty
 	Shards []int `json:"shards"`
 
-	// [Deprecated since API v0] The amount of shards a bot has (may be empty)
+	// The amount of shards a bot has (may be empty)
 	ShardCount int `json:"shard_count"`
 }
 
@@ -132,13 +150,13 @@ type BotStatsPayload struct {
 	// The amount of servers the bot is in, must not be zero.
 	ServerCount int `json:"server_count"`
 
-	// [Deprecated since API v0] The amount of servers the bot is in per shard.
+	// The amount of servers the bot is in per shard.
 	Shards []int `json:"shards"`
 
-	// [Deprecated since API v0] The zero-indexed id of the shard posting. Makes server_count set the shard specific server count (optional)
+	// The zero-indexed id of the shard posting. Makes server_count set the shard specific server count (optional)
 	ShardID int `json:"shard_id"`
 
-	// [Deprecated since API v0] The amount of shards the bot has (optional)
+	// The amount of shards the bot has (optional)
 	ShardCount int `json:"shard_count"`
 }
 
@@ -288,7 +306,7 @@ func (c *Client) GetVotes(page int) ([]*User, error) {
 //
 // # Requires authentication
 //
-// [Deprecated since API v0]: The _botID argument is no longer used.
+// The _botID argument is no longer used.
 func (c *Client) HasUserVoted(_botID, userID string) (bool, error) {
 	req, err := c.createRequest("GET", "bots/check", nil)
 
@@ -327,7 +345,7 @@ func (c *Client) HasUserVoted(_botID, userID string) (bool, error) {
 
 // Information about a specific bot's stats
 //
-// [Deprecated since API v0]: The _botID argument is no longer used.
+// The _botID argument is no longer used.
 func (c *Client) GetBotStats(_botID string) (*BotStats, error) {
 	req, err := c.createRequest("GET", "bots/stats", nil)
 
@@ -362,7 +380,7 @@ func (c *Client) GetBotStats(_botID string) (*BotStats, error) {
 //
 // # Requires authentication
 //
-// [Deprecated since API v0]: The _botID argument is no longer used.
+// The _botID argument is no longer used.
 func (c *Client) PostBotStats(_botID string, payload *BotStatsPayload) error {
 	if payload.ServerCount <= 0 {
 		return ErrInvalidRequest

@@ -1,5 +1,7 @@
 package dbl
 
+import "encoding/json"
+
 type User struct {
 	// The id of the user
 	ID string `json:"id"`
@@ -7,56 +9,91 @@ type User struct {
 	// The username of the user
 	Username string `json:"username"`
 
-	// [Deprecated since API v0]: The discriminator of the user
+	// The discriminator of the user
 	Discriminator string `json:"discriminator"`
 
 	// The avatar hash of the user's avatar (may be empty)
 	Avatar string `json:"avatar"`
 
-	// [Deprecated since API v0]: The cdn hash of the user's avatar if the user has none
+	// The cdn hash of the user's avatar if the user has none
 	DefAvatar string `json:"defAvatar"`
 
-	// [Deprecated since API v0]: The bio of the user
+	// The bio of the user
 	Biography string `json:"bio"`
 
-	// [Deprecated since API v0]: The banner image url of the user (may be empty)
+	// The banner image url of the user (may be empty)
 	Banner string `json:"banner"`
 
-	// [Deprecated since API v0]: The user's socials
+	// The user's socials
 	Social *Social `json:"social"`
 
-	// [Deprecated since API v0]: The custom hex color of the user (may be empty)
+	// The custom hex color of the user (may be empty)
 	Color string `json:"color"`
 
-	// [Deprecated since API v0]: The supporter status of the user
+	// The supporter status of the user
 	Supporter bool `json:"supporter"`
 
-	// [Deprecated since API v0]: The certified status of the user
+	// The certified status of the user
 	CertifiedDeveloper bool `json:"certifiedDev"`
 
-	// [Deprecated since API v0]: The mod status of the user
+	// The mod status of the user
 	Moderator bool `json:"mod"`
 
-	// [Deprecated since API v0]: The website moderator status of the user
+	// The website moderator status of the user
 	WebsiteModerator bool `json:"webMod"`
 
-	// [Deprecated since API v0]: The admin status of the user
+	// The admin status of the user
 	Admin bool `json:"admin"`
 }
 
 type Social struct {
-	// [Deprecated since API v0]: The youtube channel id of the user (may be empty)
+	// The youtube channel id of the user (may be empty)
 	Youtube string `json:"youtube"`
 
-	// [Deprecated since API v0]: The reddit username of the user (may be empty)
+	// The reddit username of the user (may be empty)
 	Reddit string `json:"reddit"`
 
-	// [Deprecated since API v0]:	The twitter username of the user (may be empty)
+	// The twitter username of the user (may be empty)
 	Twitter string `json:"twitter"`
 
-	// [Deprecated since API v0]: The instagram username of the user (may be empty)
+	// The instagram username of the user (may be empty)
 	Instagram string `json:"instagram"`
 
-	// [Deprecated since API v0]: The github username of the user (may be empty)
+	// The github username of the user (may be empty)
 	Github string `json:"github"`
+}
+
+// Information about a particular user
+func (c *Client) GetUser(UserID string) (*User, error) {
+	if c.token == "" {
+		return nil, ErrRequireAuthentication
+	}
+
+	req, err := c.createRequest("GET", "users/"+UserID, nil)
+
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := c.httpClient.Do(req)
+
+	if err != nil {
+		return nil, err
+	}
+
+	body, err := c.readBody(res)
+
+	if err != nil {
+		return nil, err
+	}
+
+	user := &User{}
+
+	err = json.Unmarshal(body, user)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return user, nil
 }
