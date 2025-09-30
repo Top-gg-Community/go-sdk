@@ -54,7 +54,7 @@ type Bot struct {
 	// The website url of the bot (may be empty)
 	Website string `json:"website"`
 
-	// The support server invite code of the bot (may be empty)
+	// The support server url of the bot (may be empty)
 	Support string `json:"support"`
 
 	// The link to the github repo of the bot (may be empty)

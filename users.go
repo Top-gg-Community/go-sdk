@@ -12,7 +12,7 @@ type User struct {
 	// The discriminator of the user
 	Discriminator string `json:"discriminator"`
 
-	// The avatar hash of the user's avatar (may be empty)
+	// The avatar url of the user (may be empty)
 	Avatar string `json:"avatar"`
 
 	// The cdn hash of the user's avatar if the user has none
