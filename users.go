@@ -63,7 +63,7 @@ type Social struct {
 	Github string `json:"github"`
 }
 
-// Information about a particular user
+// [Deprecated] Information about a particular user
 func (c *Client) GetUser(UserID string) (*User, error) {
 	if c.token == "" {
 		return nil, ErrRequireAuthentication
