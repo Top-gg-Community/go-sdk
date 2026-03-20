@@ -1,5 +1,6 @@
-package dbl
+package topgg
 
 const (
-	BaseURL = "https://top.gg/api/"
+	APIVersion = "v1"
+	BaseURL    = "https://top.gg/api/" + APIVersion
 )
