@@ -1,0 +1,45 @@
+# Workflow to perform code quality checks on each commit/PR to master
+name: Code Quality
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - "master"
+  push:
+    branches:
+      - "master"
+  merge_group:
+    types: [checks_requested]
+  # allow manually triggering on branches
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  go_version: 1.19
+
+concurrency:
+  group: ${{github.workflow}}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  golangci-lint:
+    name: Lint with golangci-lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Git repository
+        uses: actions/checkout@v6
+
+      - name: Setup Go environment
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.go_version }}
+          check-latest: true
+          cache: true
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v3
+        with:
+          version: v1.54.2

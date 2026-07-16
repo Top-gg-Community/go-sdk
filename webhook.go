@@ -1,110 +1,256 @@
-package dbl
+package topgg
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"io/ioutil"
+	"fmt"
+	"io"
+	"log"
 	"net/http"
-	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
-type ListenerFunc func(*WebhookPayload)
+// https://docs.top.gg/api/v1/webhooks#supported-scopes
+type Scope string
 
-type WebhookListener struct {
-	token   string
-	handler ListenerFunc
-	mux     *http.ServeMux
+const (
+	ScopeVoteCreate        Scope = "vote.create"
+	ScopeWebhookTest       Scope = "webhook.test"
+	ScopeIntegrationCreate Scope = "integration.create"
+	ScopeIntegrationDelete Scope = "integration.delete"
+)
+
+// Represents a minimal project object from a webhook payload
+type PartialProject struct {
+	Type       ProjectType `json:"type"`
+	Platform   Platform    `json:"platform"`
+	ID         Snowflake   `json:"id"`
+	PlatformID Snowflake   `json:"platform_id"`
+}
+
+// WebhookUser represents a user in a webhook payload
+type WebhookUser struct {
+	Name       string    `json:"name"`
+	Avatar     string    `json:"avatar_url"`
+	ID         Snowflake `json:"id"`
+	PlatformID Snowflake `json:"platform_id"`
+}
+
+type IntegrationCreatePayload struct {
+	ConnectionID string         `json:"connection_id"`
+	Secret       string         `json:"webhook_secret"`
+	Project      PartialProject `json:"project"`
+	User         WebhookUser    `json:"user"`
+}
+
+type IntegrationDeletePayload struct {
+	ConnectionID string `json:"connection_id"`
+}
+
+// https://docs.top.gg/webhooks/events#vote-create
+type VoteCreatePayload struct {
+	VotedAt   time.Time         `json:"created_at"`
+	ExpiresAt time.Time         `json:"expires_at"`
+	Query     map[string]string `json:"query"`
+	Project   PartialProject    `json:"project"`
+	User      WebhookUser       `json:"user"`
+	ID        Snowflake         `json:"id"`
+	Weight    int               `json:"weight"`
+}
+
+// https://docs.top.gg/webhooks/events#webhook-test
+type WebhookTestPayload struct {
+	Project PartialProject `json:"project"`
+	User    WebhookUser    `json:"user"`
 }
 
 type WebhookPayload struct {
-	// ID of the bot that received a vote
-	Bot string
-
-	// ID of the user who voted
-	User string
-
-	// The type of the vote (should always be "upvote" except when using the test button it's "test")
-	Type string
-
-	// Whether the weekend multiplier is in effect, meaning users votes count as two
-	IsWeekend bool
-
-	// Query string params found on the /bot/:ID/vote page. Example: ?a=1&b=2
-	Query url.Values
+	Type Scope           `json:"type"`
+	Data json.RawMessage `json:"data"`
 }
 
-type wPayload struct {
-	// ID of the bot that received a vote
-	Bot string `json:"bot"`
-
-	// ID of the user who voted
-	User string `json:"user"`
-
-	// The type of the vote (should always be "upvote" except when using the test button it's "test")
-	Type string `json:"type"`
-
-	// Whether the weekend multiplier is in effect, meaning users votes count as two
-	IsWeekend bool `json:"isWeekend"`
-
-	// Query string params found on the /bot/:ID/vote page. Example: ?a=1&b=2
-	Query string `json:"query"`
+type WebhookOptions struct {
+	OnVote              func(vote VoteCreatePayload)
+	OnIntegrationCreate func(integration IntegrationCreatePayload)
+	OnIntegrationDelete func(integration IntegrationDeletePayload)
+	OnTest              func(test WebhookTestPayload)
+	Secret              string
+	TimestampWindow     time.Duration
 }
 
-// Create a new webhook listener
-func NewListener(token string, handler func(*WebhookPayload)) *WebhookListener {
-	return &WebhookListener{
-		token:   token,
-		handler: ListenerFunc(handler),
-	}
+type Webhook struct {
+	onVote              func(vote VoteCreatePayload)
+	onIntegrationCreate func(integration IntegrationCreatePayload)
+	onIntegrationDelete func(integration IntegrationDeletePayload)
+	onTest              func(test WebhookTestPayload)
+	traceLogger         *log.Logger
+	secret              string
+	timestampWindow     time.Duration
+	secretMu            sync.RWMutex
 }
 
-// Starts listening on specific address. A Blocking call.
-// Returns non-nil error from ListenAndServe
-func (wl *WebhookListener) Serve(addr string) error {
-	wl.mux = http.NewServeMux()
-
-	wl.mux.HandleFunc("/", wl.handlePayload)
-
-	return http.ListenAndServe(addr, wl.mux)
+func (w *Webhook) tracef(format string, v ...any) {
+	w.traceLogger.Printf("[WEBHOOK] "+format, v...)
 }
 
-func (wl *WebhookListener) handlePayload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-
+// Handles modern v1 (x-topgg-signature HMAC) webhooks.
+func (w *Webhook) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if r.Header.Get("Authorization") != wl.token {
-		w.WriteHeader(http.StatusUnauthorized)
-
-		return
-	}
-
-	body, err := ioutil.ReadAll(r.Body)
-
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024)) // 2MB limit
 	if err != nil {
+		http.Error(rw, "bad request", http.StatusBadRequest)
 		return
 	}
 
-	p := &wPayload{}
+	defer func() {
+		if cErr := r.Body.Close(); cErr != nil {
+			w.tracef("Failed to close webhook request body: %v", cErr)
+		}
+	}()
 
-	if err = json.Unmarshal(body, p); err != nil {
+	signatureHeader := r.Header.Get("x-topgg-signature")
+	if signatureHeader == "" {
+		http.Error(rw, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
-	m, err := url.ParseQuery(p.Query)
+	w.handleV1(rw, body, signatureHeader)
+}
 
+// Parses modern v1 Webhooks using HMAC verification and routes to callbacks.
+// The integration secret will automatically update in-memory upon integration.create events.
+func (w *Webhook) handleV1(rw http.ResponseWriter, body []byte, signatureHeader string) {
+	if err := w.validateV1(signatureHeader, body); err != nil {
+		w.tracef("Failed to validate signature: %v", err)
+		http.Error(rw, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	var payload WebhookPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		w.tracef("Failed to unmarshal base payload: %v", err)
+		http.Error(rw, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	switch payload.Type {
+	case ScopeVoteCreate:
+		if w.onVote == nil {
+			break
+		}
+
+		var vote VoteCreatePayload
+		if err := json.Unmarshal(payload.Data, &vote); err != nil {
+			w.tracef("Failed to unmarshal %s payload: %v", payload.Type, err)
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		w.onVote(vote)
+	case ScopeIntegrationCreate:
+		var integration IntegrationCreatePayload
+		if err := json.Unmarshal(payload.Data, &integration); err != nil {
+			w.tracef("Failed to unmarshal %s payload: %v", payload.Type, err)
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		w.secretMu.Lock()
+		w.secret = integration.Secret
+		w.secretMu.Unlock()
+		if w.onIntegrationCreate != nil {
+			w.onIntegrationCreate(integration)
+		}
+	case ScopeIntegrationDelete:
+		if w.onIntegrationDelete == nil {
+			break
+		}
+
+		var integration IntegrationDeletePayload
+		if err := json.Unmarshal(payload.Data, &integration); err != nil {
+			w.tracef("Failed to unmarshal %s payload: %v", payload.Type, err)
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		w.onIntegrationDelete(integration)
+	case ScopeWebhookTest:
+		if w.onTest == nil {
+			break
+		}
+
+		var test WebhookTestPayload
+		if err := json.Unmarshal(payload.Data, &test); err != nil {
+			w.tracef("Failed to unmarshal %s payload: %v", payload.Type, err)
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		w.onTest(test)
+	}
+
+	rw.WriteHeader(http.StatusOK)
+}
+
+func (w *Webhook) validateV1(signatureHeader string, body []byte) error {
+	parts := strings.Split(signatureHeader, ",")
+	parsedSignature := make(map[string]string)
+	for _, part := range parts {
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) == 2 {
+			parsedSignature[kv[0]] = kv[1]
+		}
+	}
+
+	tStr, hasT := parsedSignature["t"]
+	sig, hasSig := parsedSignature["v1"]
+
+	if !hasT || !hasSig {
+		return fmt.Errorf("invalid signature format")
+	}
+
+	tInt, err := strconv.ParseInt(tStr, 10, 64)
 	if err != nil {
-		return
+		return fmt.Errorf("invalid timestamp format")
 	}
 
-	w.WriteHeader(http.StatusNoContent)
+	// Replay attack prevention
+	tTime := time.Unix(tInt, 0)
+	if w.timestampWindow > 0 {
+		if time.Since(tTime) > w.timestampWindow || time.Since(tTime) < -w.timestampWindow {
+			return fmt.Errorf("timestamp outside of accepted time window")
+		}
+	}
 
-	wl.handler(&WebhookPayload{
-		Bot:       p.Bot,
-		User:      p.User,
-		Type:      p.Type,
-		IsWeekend: p.IsWeekend,
-		Query:     m,
-	})
+	w.secretMu.RLock()
+	secret := w.secret
+	w.secretMu.RUnlock()
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, err = fmt.Fprintf(mac, "%s.", tStr)
+	if err != nil {
+		return fmt.Errorf("failed to write timestamp to hmac: %w", err)
+	}
+
+	_, err = mac.Write(body)
+	if err != nil {
+		return fmt.Errorf("failed to write body to hmac: %w", err)
+	}
+
+	digest := hex.EncodeToString(mac.Sum(nil))
+
+	if !hmac.Equal([]byte(sig), []byte(digest)) {
+		return fmt.Errorf("invalid signature")
+	}
+
+	return nil
 }

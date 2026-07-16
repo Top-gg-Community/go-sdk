@@ -1,79 +1,163 @@
-package dbl
+package topgg
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
-	"sync"
+	"os"
 	"time"
-
-	"golang.org/x/time/rate"
 )
 
-const defaultTimeout = 3 * time.Second
-
-// HTTPClient is an interface for HTTP client implementations.
-type HTTPClient interface {
-	Do(*http.Request) (*http.Response, error)
-}
-
-// OptionFunc is a function that modifies the the *Client provided.
-type OptionFunc func(*Client) error
-
-// Client contains fields and methods for interacting with the Discord Bot List
-// API.
 type Client struct {
-	sync.Mutex
-
-	// bots/* 60/m with 1 hour block if exceeded
-	// Indicates how long the timeout period is/when you will be able to send requests again
-	// Upon exceeding a rate limit, this will be updated with the retry-after value.
-	RetryAfter int
-
-	limiter    *rate.Limiter
-	httpClient HTTPClient
-	token      string
+	limiter     *RateLimiter
+	traceLogger *log.Logger
+	HTTPClient  http.Client
+	token       string
 }
 
-// NewClient returns a new *Client after applying the options provided.
-func NewClient(token string, options ...OptionFunc) (*Client, error) {
-	client := &Client{
-		limiter:    rate.NewLimiter(1, 60),
-		httpClient: &http.Client{Timeout: defaultTimeout},
-		token:      token,
-	}
-
-	for _, optionFunc := range options {
-		if optionFunc == nil {
-			return nil, fmt.Errorf("invalid nil dbl.Client option func")
-		}
-
-		if err := optionFunc(client); err != nil {
-			return nil, fmt.Errorf("error running dbl.Client option func: %w", err)
-		}
-	}
-
-	return client, nil
+type ClientOptions struct {
+	RateLimiterOptions RateLimiterOptions
+	HTTPClient         *http.Client
+	Token              string
+	MaxWaitTime        time.Duration
+	RetryThreshold     uint32
+	MaxRetries         uint8
+	Trace              bool
 }
 
-// HTTPClientOption allows for customizing the HTTP client used.
-func HTTPClientOption(httpClient HTTPClient) OptionFunc {
-	return func(client *Client) error {
-		client.httpClient = httpClient
+func NewClient(opt ClientOptions) *Client {
+	maxTimeout := 10 * time.Second
+	if opt.MaxWaitTime != 0 {
+		maxTimeout = opt.MaxWaitTime
+	}
 
-		return nil
+	maxRetries := opt.MaxRetries
+	if opt.MaxRetries == 0 {
+		maxRetries = 3
+	}
+
+	retryThreshold := opt.RetryThreshold
+	if retryThreshold == 0 {
+		retryThreshold = 60
+	}
+
+	traceLogger := log.New(io.Discard, "[Top.gg SDK] ", 0)
+	if opt.Trace {
+		traceLogger.SetOutput(os.Stdout)
+		traceLogger.SetFlags(log.LstdFlags)
+	}
+	opt.RateLimiterOptions.TraceLogger = traceLogger
+
+	limiter := NewRateLimiter(opt.RateLimiterOptions)
+
+	clientCopy := http.Client{}
+	if opt.HTTPClient != nil {
+		clientCopy = *opt.HTTPClient
+	} else {
+		transport := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2: false,
+			MaxIdleConns:      256,
+			IdleConnTimeout:   90 * time.Second,
+		}
+
+		clientCopy.Transport = &rateLimitTransport{
+			limiter:        limiter,
+			innerTransport: transport,
+			maxRetries:     maxRetries,
+			retryThreshold: int64(retryThreshold),
+		}
+		clientCopy.Timeout = maxTimeout
+	}
+
+	return &Client{
+		limiter:     limiter,
+		HTTPClient:  clientCopy,
+		token:       opt.Token,
+		traceLogger: traceLogger,
 	}
 }
 
-// TimeoutOption allows for customizing the HTTP client timeout.
-func TimeoutOption(duration time.Duration) OptionFunc {
-	return func(client *Client) error {
-		httpClient, ok := client.httpClient.(*http.Client)
-		if !ok {
-			return fmt.Errorf("unable to type assert Client.httpClient to *http.Client")
+func (c *Client) tracef(format string, v ...any) {
+	c.traceLogger.Printf("[CLIENT] "+format, v...)
+}
+
+func (c *Client) request(ctx context.Context, method, route string, jsonPayload any) (response []byte, err error) {
+	var body io.Reader
+	if jsonPayload != nil {
+		var buf bytes.Buffer
+		encoder := json.NewEncoder(&buf)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(jsonPayload); err != nil {
+			return nil, fmt.Errorf("failed to encode JSON payload: %w", err)
 		}
+		body = &buf
+	}
 
-		httpClient.Timeout = duration
+	url := BaseURL + route
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
 
-		return nil
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("Authorization", "Bearer "+c.token)
+
+	c.tracef("Making API request: %s :: %s/%s", method, BaseURL, route)
+
+	res, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if cErr := res.Body.Close(); cErr != nil && err == nil {
+			err = fmt.Errorf("failed to close response body: %w", cErr)
+		}
+	}()
+
+	responseBody, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	if res.StatusCode >= http.StatusOK && res.StatusCode < http.StatusMultipleChoices {
+		return responseBody, nil
+	}
+
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		return nil, ErrUnauthorizedRequest
+	}
+
+	return nil, fmt.Errorf("request failed with status %s: %s", res.Status, string(responseBody))
+}
+
+func (c *Client) NewWebhookHandler(opt WebhookOptions) http.Handler {
+	window := opt.TimestampWindow
+	if window == 0 {
+		window = 30 * time.Second
+	}
+
+	return &Webhook{
+		secret:              opt.Secret,
+		timestampWindow:     window,
+		onVote:              opt.OnVote,
+		onIntegrationCreate: opt.OnIntegrationCreate,
+		onIntegrationDelete: opt.OnIntegrationDelete,
+		onTest:              opt.OnTest,
+		traceLogger:         c.traceLogger,
 	}
 }
